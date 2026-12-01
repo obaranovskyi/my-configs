@@ -268,12 +268,19 @@ def extract_cards(api, page_id: str, marker: str) -> List[Card]:
     return cards
 
 
-def fetch_plan(api, cfg: dict, state: dict, full: bool = False) -> SyncPlan:
+def fetch_plan(api, cfg: dict, state: dict, full: bool = False, progress=None) -> SyncPlan:
+    """`progress(done, total, title)` is called after each page (optional)."""
     plan = SyncPlan()
     known: Dict[str, Any] = state.get("pages", {})
     skip_types = set(cfg.get("skip_types", ["Archived"]))
     marker = cfg.get("anki_block_marker", "Anki")
-    for page in api.query_database(cfg["database_id"]):
+    if progress:
+        progress(0, 0, "")
+    pages = list(api.query_database(cfg["database_id"]))
+    total = len(pages)
+    for done, page in enumerate(pages, 1):
+        if progress:
+            progress(done, total, prop_text(page, cfg.get("title_property", "Назва")))
         if page.get("archived") or page.get("in_trash"):
             continue
         if skip_types & set(prop_multi(page, cfg.get("type_property", "Type"))):

@@ -178,3 +178,12 @@ def test_archived_page_removes_its_cards(col):
     res = run(col, api)
     assert res.removed == 3
     assert not col.find_notes('"note:2nd Brain (Notion)"')
+
+
+def test_progress_reports_every_page(col):
+    api = FakeNotion()
+    systems_page(api)
+    calls = []
+    sc.fetch_plan(api, CFG, sc.load_state(col), progress=lambda d, t, title: calls.append((d, t, title)))
+    assert calls[0] == (0, 0, "")
+    assert calls[1:] == [(1, 3, "Системне мислення"), (2, 3, "Claude"), (3, 3, "Пенсія")]

@@ -57,11 +57,22 @@ def sync(manual: bool = True, full: bool = False) -> None:
 
         CollectionOp(parent=mw, op=apply).success(done).failure(_failed).run_in_background()
 
+    def report(done: int, total: int, title: str) -> None:
+        if not manual:
+            return
+        if total == 0:
+            label = "Notion: читаю список сторінок…"
+        else:
+            label = f"Notion: {done} / {total}\n{title[:60]}"
+        mw.taskman.run_on_main(
+            lambda: mw.progress.update(label=label, value=done, max=total or None)
+        )
+
     QueryOp(
         parent=mw,
-        op=lambda _col: sync_core.fetch_plan(api, conf, state, full=full),
+        op=lambda _col: sync_core.fetch_plan(api, conf, state, full=full, progress=report),
         success=on_fetched,
-    ).failure(_failed).with_progress("Читаю Notion…" if manual else None).run_in_background()
+    ).failure(_failed).with_progress("Notion: підключаюсь…" if manual else None).run_in_background()
 
 
 def _failed(exc: Exception) -> None:
