@@ -83,7 +83,7 @@ build.sh           # → dist/notion_2nd_brain.ankiaddon
 ### Встановлення
 
 1. notion.so/my-integrations → New integration (Internal) → скопіювати **Internal Integration Secret**.
-2. У Notion на базі «Нотатки» (або на сторінці 2nd Brain): `···` → **Connections** → додати інтеграцію.
+2. Дати інтеграції доступ до бази — див. [Доступ інтеграції до 2nd Brain](#доступ-інтеграції-до-2nd-brain).
 3. Зібрати й поставити:
    ```bash
    ./build.sh                       # → dist/notion_2nd_brain.ankiaddon
@@ -91,6 +91,38 @@ build.sh           # → dist/notion_2nd_brain.ankiaddon
    Anki → Tools → Add-ons → **Install from file…** → вибрати `.ankiaddon` → перезапустити.
    (Або для розробки: `ln -s "$PWD/notion_2nd_brain" ~/Library/Application\ Support/Anki2/addons21/notion_2nd_brain`)
 4. Tools → Add-ons → 2nd Brain → **Config** → вставити токен у `notion_token`.
+
+### Доступ інтеграції до 2nd Brain
+
+Найпростіше дати доступ одразу до всієї сторінки 2nd Brain. Доступ до сторінки
+поширюється на все, що лежить усередині неї, разом із базою «Нотатки».
+
+**Спосіб 1: через сторінку в Notion**
+
+1. Відкрий у Notion сторінку **🌞 2nd Brain** у браузері або в застосунку.
+2. Угорі праворуч натисни **···**.
+3. Прокрути меню вниз до **Connections** (залежно від версії — «Add connections» або «Підключення»).
+4. Почни вводити назву своєї інтеграції і вибери її.
+5. Notion попередить, що інтеграція отримає доступ до цієї сторінки і всіх вкладених — натисни **Confirm**.
+
+**Спосіб 2: через налаштування інтеграції**
+
+1. Відкрий notion.so/my-integrations і вибери свою інтеграцію.
+2. Перейди на вкладку **Access** і натисни **Edit access** або **Select pages**.
+3. Знайди й відміть **2nd Brain**, потім натисни **Save**.
+
+**Перевірка:** знову відкрий `···` → **Connections** на сторінці 2nd Brain — інтеграція має бути в списку.
+Якщо її немає в пошуку, найімовірніше, її створено в іншому робочому просторі Notion. Вона має бути
+в тому самому, де лежить 2nd Brain.
+
+### Якщо щось не працює
+
+| Помилка | Що означає | Що робити |
+| --- | --- | --- |
+| `Notion token is not set` | Токен не вставлено | Tools → Add-ons → Config → `notion_token` |
+| `Notion API 401` | Токен неправильний або відкликаний | Скопіюй Internal Integration Secret ще раз |
+| `Notion API 404 … object_not_found … Could not find database` | Базу не поділено з інтеграцією (або невірний `database_id`) | [Доступ інтеграції до 2nd Brain](#доступ-інтеграції-до-2nd-brain) |
+| Немає кнопки «⟳ Notion» | Доповнення не завантажилось | Перезапусти Anki; Tools → Add-ons — чи увімкнене; версія Anki ≥ 23.10 |
 
 ### Використання
 
