@@ -1,0 +1,180 @@
+"""Tests against a real Anki collection with a fake Notion API.
+
+Run:  python3 -m pytest tests -q   (needs `pip install anki pytest`)
+"""
+import copy
+import os
+import sys
+import tempfile
+
+import pytest
+from anki.collection import Collection
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "notion_2nd_brain"))
+import json  # noqa: E402
+
+import sync_core as sc  # noqa: E402
+
+CFG = json.load(open(os.path.join(os.path.dirname(__file__), "..", "notion_2nd_brain", "config.json")))
+CFG["sections"] = {
+    "🤖 AI": "🤖 AI",
+    "🧩 Problem Solving and Adaptation": "🧠 Мислення і логіка",
+    "💭 Мислення": "🧠 Мислення і логіка",
+    "💵 Фінанси": "💵 Фінанси",
+}
+
+
+def rt(text, **ann):
+    return [{"type": "text", "plain_text": text, "annotations": ann, "href": None}]
+
+
+def page(pid, title, topic, sub=None, edited="2026-12-01T10:00:00.000Z", types=()):
+    props = {
+        "Назва": {"type": "title", "title": rt(title)},
+        "Тема": {"type": "select", "select": {"name": topic} if topic else None},
+        "Підтема": {"type": "select", "select": {"name": sub} if sub else None},
+        "Type": {"type": "multi_select", "multi_select": [{"name": t} for t in types]},
+    }
+    return {"id": pid, "url": f"https://notion.so/{pid}", "last_edited_time": edited, "properties": props}
+
+
+def blk(bid, btype, text="", children=None, **extra):
+    b = {"id": bid, "type": btype, "has_children": bool(children), btype: {"rich_text": rt(text), **extra}}
+    return b, children or []
+
+
+class FakeNotion:
+    def __init__(self):
+        self.pages = []
+        self.children = {}
+        self.calls = 0
+
+    def add_tree(self, parent, items):
+        self.children[parent] = []
+        for b, kids in items:
+            self.children[parent].append(b)
+            if kids:
+                self.add_tree(b["id"], kids)
+
+    def query_database(self, _db):
+        yield from copy.deepcopy(self.pages)
+
+    def block_children(self, bid):
+        self.calls += 1
+        return copy.deepcopy(self.children.get(bid, []))
+
+
+@pytest.fixture
+def col():
+    d = tempfile.mkdtemp()
+    c = Collection(os.path.join(d, "test.anki2"))
+    yield c
+    c.close()
+
+
+def systems_page(api, edited="2026-12-01T10:00:00.000Z", second_answer="Латки, що не працюють"):
+    api.pages = [
+        page("p-sys", "Системне мислення", "🧩 Problem Solving and Adaptation", edited=edited),
+        page("p-ai", "Claude", "🤖 AI"),
+        page("p-fin", "Пенсія", "💵 Фінанси", "👴 Фінграмотність › Пенсія і FIRE"),
+    ]
+    api.add_tree("p-sys", [
+        blk("q", "callout", "Питання", [  # orange self-check block: must be ignored
+            blk("q1", "toggle", "З чого складається система?", [blk("q1a", "paragraph", "Елементи")]),
+        ]),
+        blk("anki", "toggle", "🃏 Anki", [
+            blk("c1", "toggle", "З чого складається система?", [
+                blk("c1a", "paragraph", "Елементи, звʼязки, мета"),
+            ]),
+            blk("c2", "toggle", "Архетип: швидке рішення із затримкою погіршує проблему?", [
+                blk("c2a", "paragraph", second_answer, None),
+            ]),
+            blk("c3", "toggle", "Рівні моделі айсберга?", [
+                blk("c3a", "numbered_list_item", "Події"),
+                blk("c3b", "numbered_list_item", "Патерни"),
+            ]),
+            blk("x", "paragraph", "просто текст, не картка"),
+        ]),
+    ])
+
+
+def run(col, api, full=False):
+    state = sc.load_state(col)
+    plan = sc.fetch_plan(api, CFG, state, full=full)
+    res = sc.apply_plan(col, plan, CFG, state)
+    sc.save_state(col, state)
+    return res
+
+
+def deck_of(col, block_id):
+    nid = col.find_notes(f'"NotionId:{block_id}"')[0]
+    return col.decks.name(col.get_note(nid).cards()[0].did)
+
+
+def test_deck_paths():
+    assert sc.deck_path(CFG, "🧩 Problem Solving and Adaptation", "", "Системне мислення") == \
+        "2nd Brain::🧠 Мислення і логіка::🧩 Problem Solving and Adaptation::Системне мислення"
+    assert sc.deck_path(CFG, "🤖 AI", "", "Claude") == "2nd Brain::🤖 AI::Claude"
+    assert sc.deck_path(CFG, "💵 Фінанси", "👴 Фінграмотність › Пенсія і FIRE", "Пенсія") == \
+        "2nd Brain::💵 Фінанси::Фінграмотність::👴 Пенсія і FIRE::Пенсія"
+    assert sc.deck_path(CFG, "💵 Фінанси", "🏦 Банк", "Іпотека") == "2nd Brain::💵 Фінанси::🏦 Банк::Іпотека"
+    assert sc.deck_path(CFG, "Нова тема", "", "X") == "2nd Brain::📦 Інше::Нова тема::X"
+    assert sc.deck_path(CFG, "", "", "a::b") == "2nd Brain::Без теми::a:b"
+
+
+def test_first_sync_creates_tree_and_cards(col):
+    api = FakeNotion()
+    systems_page(api)
+    res = run(col, api)
+    assert res.added == 3
+    names = set(col.decks.all_names())
+    assert "2nd Brain::🤖 AI::Claude" in names                       # empty page deck still created
+    assert "2nd Brain::💵 Фінанси::Фінграмотність::👴 Пенсія і FIRE::Пенсія" in names
+    assert deck_of(col, "c1").endswith("Problem Solving and Adaptation::Системне мислення")
+    assert not col.find_notes('"NotionId:q1"')                       # self-check toggles ignored
+    note = col.get_note(col.find_notes('"NotionId:c3"')[0])
+    assert note["Back"] == "<ol><li>Події</li><li>Патерни</li></ol>"
+    assert "2nd_brain" in note.tags
+
+
+def test_unchanged_page_is_not_refetched(col):
+    api = FakeNotion()
+    systems_page(api)
+    run(col, api)
+    api.calls = 0
+    res = run(col, api)
+    assert api.calls == 0 and not res.changed
+
+
+def test_edit_updates_instead_of_duplicating(col):
+    api = FakeNotion()
+    systems_page(api)
+    run(col, api)
+    systems_page(api, edited="2026-12-02T10:00:00.000Z", second_answer="Fixes that Fail")
+    res = run(col, api)
+    assert (res.added, res.updated) == (0, 1)
+    assert len(col.find_notes('"note:2nd Brain (Notion)"')) == 3
+    note = col.get_note(col.find_notes('"NotionId:c2"')[0])
+    assert "Fixes that Fail" in note["Back"]
+
+
+def test_deleted_toggle_and_moved_page(col):
+    api = FakeNotion()
+    systems_page(api)
+    run(col, api)
+    # remove card c3, and move the page to another Тема
+    api.children["anki"] = [b for b in api.children["anki"] if b["id"] != "c3"]
+    api.pages[0] = page("p-sys", "Системне мислення", "💭 Мислення", edited="2026-12-03T10:00:00.000Z")
+    res = run(col, api)
+    assert res.removed == 1 and res.moved == 2
+    assert deck_of(col, "c1") == "2nd Brain::🧠 Мислення і логіка::💭 Мислення::Системне мислення"
+
+
+def test_archived_page_removes_its_cards(col):
+    api = FakeNotion()
+    systems_page(api)
+    run(col, api)
+    api.pages[0]["properties"]["Type"]["multi_select"] = [{"name": "Archived"}]
+    res = run(col, api)
+    assert res.removed == 3
+    assert not col.find_notes('"note:2nd Brain (Notion)"')

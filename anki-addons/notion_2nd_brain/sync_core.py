@@ -1,0 +1,422 @@
+"""Core sync logic: Notion 2nd Brain database -> Anki decks and notes.
+
+Kept free of `aqt` so it can be tested with the plain `anki` package.
+
+Phase 1 (`fetch_plan`, background thread, network only):
+    read the database, and for every changed page read its "🃏 Anki" block.
+Phase 2 (`apply_plan`, main thread, collection only):
+    create decks, add/update/move/delete notes, save state.
+"""
+from __future__ import annotations
+
+import html
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
+
+STATE_KEY = "notion_2nd_brain_state"
+NOTE_TYPE = "2nd Brain (Notion)"
+FIELDS = ["Front", "Back", "Source", "NotionId"]
+
+CSS = """
+.card { font-family: -apple-system, "Segoe UI", sans-serif; font-size: 20px;
+        line-height: 1.5; text-align: left; max-width: 720px; margin: 0 auto;
+        color: #1f1f1f; background: #fff; }
+.nightMode .card, .card.nightMode { color: #eee; background: #1e1e1e; }
+.front { font-weight: 500; }
+.back { margin-top: 8px; }
+.source { margin-top: 18px; font-size: 13px; opacity: .6; }
+code { background: rgba(127,127,127,.15); padding: 1px 4px; border-radius: 4px; }
+blockquote { border-left: 3px solid rgba(127,127,127,.5); margin: 6px 0; padding-left: 10px; }
+.callout { background: rgba(127,127,127,.1); border-radius: 6px; padding: 8px 10px; }
+"""
+FRONT_TMPL = '<div class="front">{{Front}}</div>'
+BACK_TMPL = (
+    '<div class="front">{{Front}}</div><hr id="answer">'
+    '<div class="back">{{Back}}</div>'
+    '{{#Source}}<div class="source">{{Source}}</div>{{/Source}}'
+)
+
+
+# --------------------------------------------------------------------------
+# Config helpers
+# --------------------------------------------------------------------------
+def prop_text(page: dict, name: str) -> str:
+    prop = (page.get("properties") or {}).get(name) or {}
+    ptype = prop.get("type")
+    if ptype == "title":
+        return "".join(t.get("plain_text", "") for t in prop.get("title", [])).strip()
+    if ptype == "select":
+        return ((prop.get("select") or {}).get("name") or "").strip()
+    if ptype == "rich_text":
+        return "".join(t.get("plain_text", "") for t in prop.get("rich_text", [])).strip()
+    return ""
+
+
+def prop_multi(page: dict, name: str) -> List[str]:
+    prop = (page.get("properties") or {}).get(name) or {}
+    if prop.get("type") == "multi_select":
+        return [o.get("name", "") for o in prop.get("multi_select", [])]
+    return []
+
+
+def _deck_part(name: str) -> str:
+    # "::" is Anki's deck separator, so it must not appear inside a name.
+    return re.sub(r"\s+", " ", name.replace("::", ":")).strip() or "—"
+
+
+def _is_emoji_token(token: str) -> bool:
+    return bool(token) and not any(ch.isalnum() for ch in token)
+
+
+def subtopic_parts(subtopic: str) -> List[str]:
+    """'💰 Фінграмотність › Особисті фінанси' -> ['Фінграмотність', '💰 Особисті фінанси'].
+
+    The emoji belongs to the leaf, so siblings ('👴 … › Пенсія і FIRE') share
+    one parent deck instead of splitting it by emoji.
+    """
+    parts = [p.strip() for p in subtopic.split("›") if p.strip()]
+    if len(parts) > 1:
+        head, _, rest = parts[0].partition(" ")
+        if rest and _is_emoji_token(head):
+            parts[0] = rest.strip()
+            parts[-1] = f"{head} {parts[-1]}"
+    return parts
+
+
+def deck_path(cfg: dict, topic: str, subtopic: str, title: str) -> str:
+    root = cfg.get("root_deck", "2nd Brain")
+    sections: Dict[str, str] = cfg.get("sections", {})
+    parts = [root]
+    section = sections.get(topic)
+    if section:
+        parts.append(section)
+    elif topic:
+        parts.append(cfg.get("unmapped_section", "📦 Інше"))
+    if topic and topic != section:
+        parts.append(topic)
+    if not topic:
+        parts.append(cfg.get("no_topic_deck", "Без теми"))
+    parts.extend(subtopic_parts(subtopic) if subtopic else [])
+    if cfg.get("deck_per_page", True):
+        parts.append(title or "Без назви")
+    return "::".join(_deck_part(p) for p in parts)
+
+
+def _norm(s: str) -> str:
+    return unicodedata.normalize("NFC", s).casefold()
+
+
+# --------------------------------------------------------------------------
+# Notion blocks -> HTML
+# --------------------------------------------------------------------------
+def rich_text_html(rich: List[dict]) -> str:
+    out = []
+    for t in rich or []:
+        if t.get("type") == "equation":
+            out.append(f"\\({html.escape(t.get('equation', {}).get('expression', ''))}\\)")
+            continue
+        text = html.escape(t.get("plain_text", "")).replace("\n", "<br>")
+        ann = t.get("annotations") or {}
+        if ann.get("code"):
+            text = f"<code>{text}</code>"
+        if ann.get("bold"):
+            text = f"<b>{text}</b>"
+        if ann.get("italic"):
+            text = f"<i>{text}</i>"
+        if ann.get("strikethrough"):
+            text = f"<s>{text}</s>"
+        if ann.get("underline"):
+            text = f"<u>{text}</u>"
+        href = t.get("href")
+        if href:
+            text = f'<a href="{html.escape(href, quote=True)}">{text}</a>'
+        out.append(text)
+    return "".join(out)
+
+
+def plain_text(block: dict) -> str:
+    body = block.get(block.get("type", ""), {}) or {}
+    return "".join(t.get("plain_text", "") for t in body.get("rich_text", []))
+
+
+def render_blocks(blocks: List[dict]) -> str:
+    """Render a list of already-expanded blocks (each may carry `_children`)."""
+    out: List[str] = []
+    i = 0
+    while i < len(blocks):
+        b = blocks[i]
+        btype = b.get("type")
+        if btype in ("bulleted_list_item", "numbered_list_item"):
+            tag = "ul" if btype == "bulleted_list_item" else "ol"
+            items = []
+            while i < len(blocks) and blocks[i].get("type") == btype:
+                items.append(f"<li>{_render_one(blocks[i])}</li>")
+                i += 1
+            out.append(f"<{tag}>{''.join(items)}</{tag}>")
+            continue
+        out.append(_render_one(b, wrap=True))
+        i += 1
+    return "".join(x for x in out if x)
+
+
+def _render_one(b: dict, wrap: bool = False) -> str:
+    btype = b.get("type", "")
+    body = b.get(btype, {}) or {}
+    text = rich_text_html(body.get("rich_text", []))
+    kids = render_blocks(b.get("_children", []))
+    if btype in ("bulleted_list_item", "numbered_list_item"):
+        return text + kids
+    if btype == "paragraph":
+        return (f"<div>{text}</div>" if text else "") + kids
+    if btype in ("heading_1", "heading_2", "heading_3"):
+        return f"<div><b>{text}</b></div>{kids}"
+    if btype == "to_do":
+        mark = "☑" if body.get("checked") else "☐"
+        return f"<div>{mark} {text}</div>{kids}"
+    if btype == "quote":
+        return f"<blockquote>{text}{kids}</blockquote>"
+    if btype == "callout":
+        icon = (body.get("icon") or {}).get("emoji", "")
+        return f'<div class="callout">{html.escape(icon)} {text}{kids}</div>'
+    if btype == "toggle":
+        return f"<div><b>{text}</b></div><div style='margin-left:12px'>{kids}</div>"
+    if btype == "code":
+        code = html.escape("".join(t.get("plain_text", "") for t in body.get("rich_text", [])))
+        return f"<pre><code>{code}</code></pre>"
+    if btype == "divider":
+        return "<hr>"
+    if btype == "equation":
+        return f"\\[{html.escape(body.get('expression', ''))}\\]"
+    if btype == "image":
+        src = (body.get("external") or {}).get("url") or (body.get("file") or {}).get("url")
+        # Notion-hosted file URLs expire after an hour, so only external images are embedded.
+        if body.get("type") == "external" and src:
+            return f'<img src="{html.escape(src, quote=True)}">'
+        return ""
+    if btype == "table":
+        rows = []
+        for r in b.get("_children", []):
+            cells = (r.get("table_row") or {}).get("cells", [])
+            rows.append("<tr>" + "".join(f"<td>{rich_text_html(c)}</td>" for c in cells) + "</tr>")
+        return "<table border='1' cellpadding='4' style='border-collapse:collapse'>" + "".join(rows) + "</table>"
+    return text + kids
+
+
+def expand(api, block_id: str, depth: int = 0, max_depth: int = 4) -> List[dict]:
+    """Fetch children recursively, attaching them as `_children`."""
+    blocks = api.block_children(block_id)
+    if depth < max_depth:
+        for b in blocks:
+            if b.get("has_children") and b.get("type") != "child_page":
+                b["_children"] = expand(api, b["id"], depth + 1, max_depth)
+    return blocks
+
+
+# --------------------------------------------------------------------------
+# Plan
+# --------------------------------------------------------------------------
+@dataclass
+class Card:
+    block_id: str
+    front: str
+    back: str
+
+
+@dataclass
+class PageInfo:
+    page_id: str
+    title: str
+    url: str
+    topic: str
+    subtopic: str
+    edited: str
+    deck: str
+    cards: Optional[List[Card]] = None  # None = unchanged, not fetched
+
+
+@dataclass
+class SyncPlan:
+    pages: List[PageInfo] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+
+
+def find_anki_block(top: List[dict], marker: str) -> Optional[dict]:
+    m = _norm(marker)
+    for b in top:
+        if b.get("type") in ("callout", "toggle", "heading_1", "heading_2", "heading_3"):
+            if m in _norm(plain_text(b)):
+                return b
+    return None
+
+
+def extract_cards(api, page_id: str, marker: str) -> List[Card]:
+    top = api.block_children(page_id)
+    anki = find_anki_block(top, marker)
+    if not anki or not anki.get("has_children"):
+        return []
+    cards: List[Card] = []
+    for child in api.block_children(anki["id"]):
+        if child.get("type") != "toggle":
+            continue
+        front = rich_text_html(child["toggle"].get("rich_text", [])).strip()
+        if not front or plain_text(child).lstrip().startswith("❕"):
+            continue
+        kids = expand(api, child["id"]) if child.get("has_children") else []
+        cards.append(Card(block_id=child["id"], front=front, back=render_blocks(kids)))
+    return cards
+
+
+def fetch_plan(api, cfg: dict, state: dict, full: bool = False) -> SyncPlan:
+    plan = SyncPlan()
+    known: Dict[str, Any] = state.get("pages", {})
+    skip_types = set(cfg.get("skip_types", ["Archived"]))
+    marker = cfg.get("anki_block_marker", "Anki")
+    for page in api.query_database(cfg["database_id"]):
+        if page.get("archived") or page.get("in_trash"):
+            continue
+        if skip_types & set(prop_multi(page, cfg.get("type_property", "Type"))):
+            continue
+        title = prop_text(page, cfg.get("title_property", "Назва"))
+        topic = prop_text(page, cfg.get("topic_property", "Тема"))
+        sub = prop_text(page, cfg.get("subtopic_property", "Підтема"))
+        info = PageInfo(
+            page_id=page["id"], title=title, url=page.get("url", ""), topic=topic,
+            subtopic=sub, edited=page.get("last_edited_time", ""),
+            deck=deck_path(cfg, topic, sub, title),
+        )
+        prev = known.get(info.page_id) or {}
+        if full or prev.get("edited") != info.edited or prev.get("deck") != info.deck:
+            try:
+                info.cards = extract_cards(api, info.page_id, marker)
+            except Exception as exc:  # keep syncing other pages
+                plan.errors.append(f"{title}: {exc}")
+                info.cards = None
+                info.edited = prev.get("edited", "")
+        plan.pages.append(info)
+    return plan
+
+
+# --------------------------------------------------------------------------
+# Apply to the collection
+# --------------------------------------------------------------------------
+def ensure_note_type(col):
+    model = col.models.by_name(NOTE_TYPE)
+    if model:
+        return model
+    mm = col.models
+    model = mm.new(NOTE_TYPE)
+    for name in FIELDS:
+        mm.add_field(model, mm.new_field(name))
+    tmpl = mm.new_template("Card 1")
+    tmpl["qfmt"] = FRONT_TMPL
+    tmpl["afmt"] = BACK_TMPL
+    mm.add_template(model, tmpl)
+    model["css"] = CSS
+    mm.add(model)
+    return mm.by_name(NOTE_TYPE)
+
+
+def _tag(s: str) -> str:
+    s = "".join(ch for ch in s if ch.isalnum() or ch in " _-").strip()
+    return re.sub(r"\s+", "_", s) or "no_topic"
+
+
+@dataclass
+class Result:
+    added: int = 0
+    updated: int = 0
+    moved: int = 0
+    removed: int = 0
+    decks: int = 0
+    errors: List[str] = field(default_factory=list)
+
+    def summary(self) -> str:
+        parts = [f"+{self.added} нових", f"{self.updated} оновлено", f"{self.removed} видалено"]
+        if self.moved:
+            parts.append(f"{self.moved} переміщено")
+        text = "Notion → Anki: " + ", ".join(parts)
+        if self.errors:
+            text += f"; помилок: {len(self.errors)}"
+        return text
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.added or self.updated or self.moved or self.removed or self.decks)
+
+
+def apply_plan(col, plan: SyncPlan, cfg: dict, state: dict) -> Result:
+    res = Result(errors=list(plan.errors))
+    model = ensure_note_type(col)
+    pages_state: Dict[str, Any] = state.setdefault("pages", {})
+    seen_pages = set()
+    base_tag = cfg.get("tag", "2nd_brain")
+
+    for p in plan.pages:
+        seen_pages.add(p.page_id)
+        if cfg.get("create_decks_for_all_pages", True) or p.cards:
+            if col.decks.id_for_name(p.deck) is None:
+                res.decks += 1
+            deck_id = col.decks.id(p.deck, create=True)
+        else:
+            deck_id = None
+        if p.cards is None:
+            continue  # unchanged page
+        prev_ids = set((pages_state.get(p.page_id) or {}).get("blocks", []))
+        current_ids = set()
+        tags = [base_tag, _tag(p.topic)] + ([_tag(p.subtopic)] if p.subtopic else [])
+        source = f'<a href="{html.escape(p.url, quote=True)}">{html.escape(p.title)}</a>'
+        for c in p.cards:
+            current_ids.add(c.block_id)
+            nids = col.find_notes(f'"note:{NOTE_TYPE}" "NotionId:{c.block_id}"')
+            if nids:
+                note = col.get_note(nids[0])
+                changed = False
+                for k, v in (("Front", c.front), ("Back", c.back), ("Source", source)):
+                    if note[k] != v:
+                        note[k] = v
+                        changed = True
+                if sorted(note.tags) != sorted(set(note.tags) | set(tags)):
+                    note.tags = sorted(set(note.tags) | set(tags))
+                    changed = True
+                if changed:
+                    col.update_note(note)
+                    res.updated += 1
+                cids = [cid for cid in note.card_ids() if col.get_card(cid).did != deck_id]
+                if cids and deck_id:
+                    col.set_deck(cids, deck_id)
+                    res.moved += 1
+            else:
+                note = col.new_note(model)
+                note["Front"], note["Back"] = c.front, c.back
+                note["Source"], note["NotionId"] = source, c.block_id
+                note.tags = tags
+                col.add_note(note, deck_id or col.decks.id(p.deck, create=True))
+                res.added += 1
+        res.removed += _remove(col, prev_ids - current_ids, cfg)
+        pages_state[p.page_id] = {"edited": p.edited, "deck": p.deck, "blocks": sorted(current_ids)}
+
+    for gone in set(pages_state) - seen_pages:  # page deleted or archived in Notion
+        res.removed += _remove(col, set(pages_state[gone].get("blocks", [])), cfg)
+        del pages_state[gone]
+    return res
+
+
+def _remove(col, block_ids, cfg) -> int:
+    if not block_ids or not cfg.get("remove_deleted_cards", True):
+        return 0
+    nids = []
+    for bid in block_ids:
+        nids.extend(col.find_notes(f'"note:{NOTE_TYPE}" "NotionId:{bid}"'))
+    if nids:
+        col.remove_notes(nids)
+    return len(nids)
+
+
+def load_state(col) -> dict:
+    return col.get_config(STATE_KEY, {"pages": {}}) or {"pages": {}}
+
+
+def save_state(col, state: dict) -> None:
+    col.set_config(STATE_KEY, state)

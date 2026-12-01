@@ -1,0 +1,26 @@
+{
+  "notion_token": "<Internal Integration Secret — вставляй тільки через Tools → Add-ons → Config>",
+  "database_id": "<database_id>",
+  "root_deck": "2nd Brain",
+  "anki_block_marker": "Anki",
+  "sync_every_minutes": 30,
+  "sync_on_startup": true,
+  "create_decks_for_all_pages": true,
+  "deck_per_page": true,
+  "remove_deleted_cards": true,
+  "skip_types": [
+    "Archived"
+  ],
+  "tag": "2nd_brain",
+  "title_property": "Назва",
+  "topic_property": "Тема",
+  "subtopic_property": "Підтема",
+  "type_property": "Type",
+  "unmapped_section": "📦 Інше",
+  "sections": {
+    "🤖 AI": "🤖 AI",
+    "🔍 Критичне мислення": "🧠 Мислення",
+    "🌀 Упередження": "🧠 Мислення",
+    "💵 Фінанси": "💵 Фінанси"
+  }
+}
