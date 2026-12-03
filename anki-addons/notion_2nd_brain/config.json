@@ -3,8 +3,6 @@
   "database_id": "<database_id>",
   "root_deck": "2nd Brain",
   "anki_block_marker": "Anki",
-  "sync_every_minutes": 30,
-  "sync_on_startup": true,
   "create_decks_for_all_pages": true,
   "deck_per_page": true,
   "remove_deleted_cards": true,

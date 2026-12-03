@@ -398,12 +398,50 @@ class Result:
         return bool(self.added or self.updated or self.moved or self.removed or self.decks)
 
 
+UNDO_LABEL = "Notion → Anki"
+
+
+def apply_with_undo(col, plan: SyncPlan, cfg: dict, state: dict):
+    """Apply the plan and save state as one undo step ("Undo Notion → Anki").
+
+    Returns (Result, OpChanges). Anki keeps only a limited number of undo steps,
+    and a note-type change can clear the undo history, so the custom undo entry
+    may be gone by the time we merge ("target undo op not found"). The changes
+    are already saved at that point, so we just skip the merged undo step.
+    """
+    from anki.collection import OpChanges
+
+    pos = col.add_custom_undo_entry(UNDO_LABEL)
+    res = apply_plan(col, plan, cfg, state)
+    save_state(col, state)
+    try:
+        changes = col.merge_undo_entries(pos)
+    except Exception as exc:  # noqa: BLE001 - backend raises a generic error here
+        if "undo" not in str(exc).lower():
+            raise
+        changes = OpChanges(
+            card=True, note=True, deck=True, tag=True, notetype=True,
+            config=True, browser_table=True, study_queues=True, note_text=True,
+        )
+    return res, changes
+
+
 def apply_plan(col, plan: SyncPlan, cfg: dict, state: dict) -> Result:
+    """Apply a SyncPlan. Note changes are batched so the whole sync is a handful
+    of backend operations instead of one per card."""
+    from anki.collection import AddNoteRequest
+
     res = Result(errors=list(plan.errors))
     model = ensure_note_type(col)
     pages_state: Dict[str, Any] = state.setdefault("pages", {})
     seen_pages = set()
     base_tag = cfg.get("tag", "2nd_brain")
+
+    to_update = []                      # notes with changed fields/tags
+    to_add = []                         # AddNoteRequest
+    moves: Dict[int, List[int]] = {}    # deck_id -> card ids
+    to_remove: set = set()              # Notion block ids whose notes go away
+    kept: set = set()                   # block ids still present on some page
 
     for p in plan.pages:
         seen_pages.add(p.page_id)
@@ -433,25 +471,37 @@ def apply_plan(col, plan: SyncPlan, cfg: dict, state: dict) -> Result:
                     note.tags = sorted(set(note.tags) | set(tags))
                     changed = True
                 if changed:
-                    col.update_note(note)
+                    to_update.append(note)
                     res.updated += 1
                 cids = [cid for cid in note.card_ids() if col.get_card(cid).did != deck_id]
                 if cids and deck_id:
-                    col.set_deck(cids, deck_id)
+                    moves.setdefault(deck_id, []).extend(cids)
                     res.moved += 1
             else:
                 note = col.new_note(model)
                 note["Front"], note["Back"] = c.front, c.back
                 note["Source"], note["NotionId"] = source, c.block_id
                 note.tags = tags
-                col.add_note(note, deck_id or col.decks.id(p.deck, create=True))
+                did = deck_id or col.decks.id(p.deck, create=True)
+                to_add.append(AddNoteRequest(note=note, deck_id=did))
                 res.added += 1
-        res.removed += _remove(col, prev_ids - current_ids, cfg)
+        if cfg.get("remove_deleted_cards", True):
+            to_remove |= prev_ids - current_ids
+        kept |= current_ids
         pages_state[p.page_id] = {"edited": p.edited, "deck": p.deck, "blocks": sorted(current_ids)}
 
     for gone in set(pages_state) - seen_pages:  # page deleted or archived in Notion
-        res.removed += _remove(col, set(pages_state[gone].get("blocks", [])), cfg)
+        if cfg.get("remove_deleted_cards", True):
+            to_remove |= set(pages_state[gone].get("blocks", []))
         del pages_state[gone]
+
+    if to_update:
+        col.update_notes(to_update)
+    for did, cids in moves.items():
+        col.set_deck(cids, did)
+    if to_add:
+        col.add_notes(to_add)
+    res.removed += _remove(col, to_remove - kept, cfg)  # a block moved to another page stays
     return res
 
 

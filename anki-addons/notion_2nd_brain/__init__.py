@@ -1,13 +1,13 @@
 """2nd Brain: Notion -> Anki.
 
-Adds a "⟳ Notion" button to Anki's top toolbar and a Tools menu entry, and
-(optionally) syncs automatically every N minutes while Anki is open.
+Adds a "⟳ Notion" button to Anki's top toolbar and a Tools menu entry.
+Sync runs only when you press one of them — there is no background sync.
 """
 from __future__ import annotations
 
 from aqt import gui_hooks, mw
 from aqt.operations import CollectionOp, QueryOp
-from aqt.qt import QAction, QKeySequence, QTimer
+from aqt.qt import QAction, QKeySequence
 from aqt.utils import showWarning, tooltip
 
 from . import sync_core
@@ -15,7 +15,6 @@ from .notion_api import NotionAPI, NotionError
 
 ADDON = __name__
 _running = False
-_timer: QTimer | None = None
 
 
 def cfg() -> dict:
@@ -40,11 +39,9 @@ def sync(manual: bool = True, full: bool = False) -> None:
 
     def on_fetched(plan: sync_core.SyncPlan) -> None:
         def apply(col):
-            pos = col.add_custom_undo_entry("Notion → Anki")
-            res = sync_core.apply_plan(col, plan, conf, state)
-            sync_core.save_state(col, state)
+            res, changes = sync_core.apply_with_undo(col, plan, conf, state)
             apply.result = res
-            return col.merge_undo_entries(pos)
+            return changes
 
         def done(_changes) -> None:
             global _running
@@ -81,20 +78,6 @@ def _failed(exc: Exception) -> None:
     showWarning(f"Синхронізація з Notion не вдалася:\n{exc}")
 
 
-def _setup_timer() -> None:
-    global _timer
-    if _timer:
-        _timer.stop()
-        _timer = None
-    minutes = int(cfg().get("sync_every_minutes", 30) or 0)
-    if minutes > 0:
-        _timer = QTimer(mw)
-        _timer.timeout.connect(lambda: sync(manual=False))
-        _timer.start(minutes * 60 * 1000)
-    if cfg().get("sync_on_startup", True):
-        QTimer.singleShot(5000, lambda: sync(manual=False))
-
-
 def _toolbar_link(links, toolbar) -> None:
     links.append(
         toolbar.create_link(
@@ -116,6 +99,4 @@ def _setup_menu() -> None:
 
 
 gui_hooks.top_toolbar_did_init_links.append(_toolbar_link)
-gui_hooks.profile_did_open.append(_setup_timer)
-mw.addonManager.setConfigUpdatedAction(ADDON, lambda _c: _setup_timer())
 _setup_menu()
