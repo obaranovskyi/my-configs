@@ -20,16 +20,50 @@ NOTE_TYPE = "2nd Brain (Notion)"
 FIELDS = ["Front", "Back", "Source", "NotionId"]
 
 CSS = """
-.card { font-family: -apple-system, "Segoe UI", sans-serif; font-size: 20px;
-        line-height: 1.5; text-align: left; max-width: 720px; margin: 0 auto;
-        color: #1f1f1f; background: #fff; }
-.nightMode .card, .card.nightMode { color: #eee; background: #1e1e1e; }
-.front { font-weight: 500; }
-.back { margin-top: 8px; }
-.source { margin-top: 18px; font-size: 13px; opacity: .6; }
-code { background: rgba(127,127,127,.15); padding: 1px 4px; border-radius: 4px; }
-blockquote { border-left: 3px solid rgba(127,127,127,.5); margin: 6px 0; padding-left: 10px; }
-.callout { background: rgba(127,127,127,.1); border-radius: 6px; padding: 8px 10px; }
+/* Layout: centered question, answer in a readable left-aligned panel. */
+.card {
+  font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 20px; line-height: 1.5;
+  color: #1f2328; background: #f6f7f9;
+  padding: 32px 16px; text-align: left;
+}
+.front, .back {
+  max-width: 680px; margin: 0 auto;
+  background: #fff; border-radius: 14px;
+  padding: 22px 28px; box-shadow: 0 2px 12px rgba(0,0,0,.06);
+}
+.front { text-align: center; font-weight: 600; font-size: 1.15em; }
+.back { margin-top: 16px; }
+hr#answer { border: none; height: 0; margin: 0; }
+.source { max-width: 680px; margin: 14px auto 0; text-align: center; font-size: 13px; opacity: .6; }
+.source a { color: inherit; }
+
+/* Content coming from Notion blocks. */
+.back > div + div { margin-top: 6px; }
+.back ul, .back ol { margin: 6px 0; padding-left: 1.3em; }
+.back li { margin: 4px 0; }
+.back b, .back strong { color: #0b63c5; }
+code { background: rgba(127,127,127,.15); padding: 1px 5px; border-radius: 5px; font-size: .9em; }
+pre { background: rgba(127,127,127,.12); padding: 10px 12px; border-radius: 8px; overflow-x: auto; }
+pre code { background: none; padding: 0; }
+blockquote { border-left: 3px solid rgba(127,127,127,.5); margin: 8px 0; padding-left: 12px; opacity: .9; }
+.callout { background: rgba(127,127,127,.1); border-radius: 8px; padding: 10px 12px; margin: 8px 0; }
+.toggle-body { margin-left: 14px; }
+.tbl { border-collapse: collapse; margin: 8px 0; }
+.tbl td { border: 1px solid rgba(127,127,127,.35); padding: 4px 8px; }
+img { max-width: 100%; border-radius: 8px; }
+hr:not(#answer) { border: none; border-top: 1px solid rgba(127,127,127,.3); margin: 12px 0; }
+
+/* Dark mode. */
+.nightMode.card, .nightMode .card, .night_mode .card { color: #e6e6e6; background: #17191c; }
+.nightMode .front, .nightMode .back, .night_mode .front, .night_mode .back { background: #22262b; box-shadow: none; }
+.nightMode .back b, .nightMode .back strong, .night_mode .back b, .night_mode .back strong { color: #6cb6ff; }
+
+/* Phones. */
+@media (max-width: 500px) {
+  .card { font-size: 18px; padding: 12px 8px; }
+  .front, .back { padding: 16px 18px; }
+}
 """
 FRONT_TMPL = '<div class="front">{{Front}}</div>'
 BACK_TMPL = (
@@ -181,7 +215,7 @@ def _render_one(b: dict, wrap: bool = False) -> str:
         icon = (body.get("icon") or {}).get("emoji", "")
         return f'<div class="callout">{html.escape(icon)} {text}{kids}</div>'
     if btype == "toggle":
-        return f"<div><b>{text}</b></div><div style='margin-left:12px'>{kids}</div>"
+        return f"<div><b>{text}</b></div><div class='toggle-body'>{kids}</div>"
     if btype == "code":
         code = html.escape("".join(t.get("plain_text", "") for t in body.get("rich_text", [])))
         return f"<pre><code>{code}</code></pre>"
@@ -200,7 +234,7 @@ def _render_one(b: dict, wrap: bool = False) -> str:
         for r in b.get("_children", []):
             cells = (r.get("table_row") or {}).get("cells", [])
             rows.append("<tr>" + "".join(f"<td>{rich_text_html(c)}</td>" for c in cells) + "</tr>")
-        return "<table border='1' cellpadding='4' style='border-collapse:collapse'>" + "".join(rows) + "</table>"
+        return "<table class='tbl'>" + "".join(rows) + "</table>"
     return text + kids
 
 
@@ -309,20 +343,31 @@ def fetch_plan(api, cfg: dict, state: dict, full: bool = False, progress=None) -
 # Apply to the collection
 # --------------------------------------------------------------------------
 def ensure_note_type(col):
-    model = col.models.by_name(NOTE_TYPE)
-    if model:
-        return model
+    """Create the note type, or bring its CSS/templates up to date with this file.
+
+    Updating in place restyles every existing card of this type, old ones included.
+    """
     mm = col.models
-    model = mm.new(NOTE_TYPE)
-    for name in FIELDS:
-        mm.add_field(model, mm.new_field(name))
-    tmpl = mm.new_template("Card 1")
-    tmpl["qfmt"] = FRONT_TMPL
-    tmpl["afmt"] = BACK_TMPL
-    mm.add_template(model, tmpl)
-    model["css"] = CSS
-    mm.add(model)
-    return mm.by_name(NOTE_TYPE)
+    model = mm.by_name(NOTE_TYPE)
+    if model is None:
+        model = mm.new(NOTE_TYPE)
+        for name in FIELDS:
+            mm.add_field(model, mm.new_field(name))
+        tmpl = mm.new_template("Card 1")
+        tmpl["qfmt"] = FRONT_TMPL
+        tmpl["afmt"] = BACK_TMPL
+        mm.add_template(model, tmpl)
+        model["css"] = CSS
+        mm.add(model)
+        return mm.by_name(NOTE_TYPE)
+    tmpl = model["tmpls"][0]
+    if (model.get("css"), tmpl.get("qfmt"), tmpl.get("afmt")) != (CSS, FRONT_TMPL, BACK_TMPL):
+        model["css"] = CSS
+        tmpl["qfmt"] = FRONT_TMPL
+        tmpl["afmt"] = BACK_TMPL
+        mm.update_dict(model)
+        model = mm.by_name(NOTE_TYPE)
+    return model
 
 
 def _tag(s: str) -> str:
