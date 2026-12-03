@@ -187,3 +187,43 @@ def test_progress_reports_every_page(col):
     sc.fetch_plan(api, CFG, sc.load_state(col), progress=lambda d, t, title: calls.append((d, t, title)))
     assert calls[0] == (0, 0, "")
     assert calls[1:] == [(1, 3, "Системне мислення"), (2, 3, "Claude"), (3, 3, "Пенсія")]
+
+
+def _many_pages(api, n_pages=12, per_page=5, edited="2026-12-01T10:00:00.000Z"):
+    api.pages = [page(f"p{i}", f"Сторінка {i}", "🤖 AI", edited=edited) for i in range(n_pages)]
+    for i in range(n_pages):
+        api.add_tree(f"p{i}", [blk(f"a{i}", "toggle", "🃏 Anki", [
+            blk(f"c{i}-{j}", "toggle", f"Питання {i}.{j} ({edited[:10]})?",
+                [blk(f"c{i}-{j}a", "paragraph", "Відповідь")])
+            for j in range(per_page)
+        ])])
+
+
+def test_big_sync_is_one_undo_step(col):
+    """Regression: >30 changes used to push the custom undo entry out of Anki's
+    undo queue -> 'target undo op not found'."""
+    api = FakeNotion()
+    _many_pages(api)
+    state = sc.load_state(col)
+    res, _ = sc.apply_with_undo(col, sc.fetch_plan(api, CFG, state), CFG, state)
+    assert res.added == 60
+    assert col.undo_status().undo == sc.UNDO_LABEL
+    # second big sync with every card edited
+    _many_pages(api, edited="2026-12-02T10:00:00.000Z")
+    state = sc.load_state(col)
+    res, _ = sc.apply_with_undo(col, sc.fetch_plan(api, CFG, state), CFG, state)
+    assert res.updated == 60
+
+
+def test_merge_failure_is_not_fatal(col, monkeypatch):
+    api = FakeNotion()
+    systems_page(api)
+    state = sc.load_state(col)
+
+    def boom(_pos):
+        raise Exception("target undo op not found")
+
+    monkeypatch.setattr(col, "merge_undo_entries", boom)
+    res, changes = sc.apply_with_undo(col, sc.fetch_plan(api, CFG, state), CFG, state)
+    assert res.added == 3 and changes.note
+    assert sc.load_state(col)["pages"]
