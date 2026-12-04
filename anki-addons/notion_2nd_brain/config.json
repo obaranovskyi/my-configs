@@ -14,6 +14,10 @@
   "topic_property": "Тема",
   "subtopic_property": "Підтема",
   "type_property": "Type",
+  "roadmap_property": "Roadmap",
+  "number_property": "Номер",
+  "roadmap_number_in_deck": true,
+  "remove_empty_stale_decks": true,
   "unmapped_section": "📦 Інше",
   "sections": {
     "🤖 AI": "🤖 AI",

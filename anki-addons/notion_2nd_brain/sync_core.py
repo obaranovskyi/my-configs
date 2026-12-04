@@ -88,6 +88,53 @@ def prop_text(page: dict, name: str) -> str:
     return ""
 
 
+def prop_relation(page: dict, name: str) -> List[str]:
+    """Page ids of a relation property, without dashes."""
+    prop = (page.get("properties") or {}).get(name) or {}
+    if prop.get("type") == "relation":
+        return [r.get("id", "").replace("-", "") for r in prop.get("relation", []) if r.get("id")]
+    return []
+
+
+def _pid(page_id: str) -> str:
+    return (page_id or "").replace("-", "")
+
+
+def num_parts(num: str) -> List[int]:
+    """'10.2' -> [10, 2]; '' -> []."""
+    return [int(x) for x in re.findall(r"\d+", num or "")]
+
+
+ROADMAP_HEADING = re.compile(r"^(?P<pre>.*?)(?P<n>\d+)\.\s+(?P<title>.+)$")
+
+
+def roadmap_sections(api, roadmap_id: str) -> Dict[int, str]:
+    """Read '## 🧱 1. AI Fundamentals' headings of a roadmap page -> {1: '🧱 AI Fundamentals'}."""
+    out: Dict[int, str] = {}
+    for b in api.block_children(roadmap_id):
+        if b.get("type") not in ("heading_1", "heading_2", "heading_3"):
+            continue
+        m = ROADMAP_HEADING.match(plain_text(b).strip())
+        if m:
+            out.setdefault(int(m.group("n")), re.sub(r"\s+", " ", f"{m.group('pre')}{m.group('title')}").strip())
+    return out
+
+
+def roadmap_deck(cfg: dict, roadmap_deck_path: str, sections: Dict[int, str], num: str, title: str) -> str:
+    """Roadmap page deck: <roadmap deck>::01 🧱 AI Fundamentals::01.05 Tokens.
+
+    Numbers are zero-padded so Anki lists decks in roadmap order (1.2 before 1.10).
+    """
+    parts = num_parts(num)
+    major = parts[0] if parts else 0
+    sec = sections.get(major) or (f"Розділ {major}" if parts else "Без номера")
+    sec_deck = f"{major:02d} {sec}" if parts else sec
+    page = title or "Без назви"
+    if parts and cfg.get("roadmap_number_in_deck", True):
+        page = ".".join(f"{x:02d}" for x in parts) + " " + page
+    return "::".join([roadmap_deck_path, _deck_part(sec_deck), _deck_part(page)])
+
+
 def prop_multi(page: dict, name: str) -> List[str]:
     prop = (page.get("properties") or {}).get(name) or {}
     if prop.get("type") == "multi_select":
@@ -312,6 +359,25 @@ def fetch_plan(api, cfg: dict, state: dict, full: bool = False, progress=None) -
         progress(0, 0, "")
     pages = list(api.query_database(cfg["database_id"]))
     total = len(pages)
+    # Roadmaps: a page that other pages point to via the «Roadmap» relation.
+    # Its pages are filed under its deck, by roadmap section and number, not by Підтема.
+    rm_prop, num_prop = cfg.get("roadmap_property", "Roadmap"), cfg.get("number_property", "Номер")
+    title_prop, topic_prop = cfg.get("title_property", "Назва"), cfg.get("topic_property", "Тема")
+    by_id = {_pid(pg["id"]): pg for pg in pages}
+    rm_of = {_pid(pg["id"]): (prop_relation(pg, rm_prop) or [None])[0] for pg in pages}
+    rm_ids = {r for r in rm_of.values() if r and r in by_id}
+    rm_info: Dict[str, Any] = {}
+    for rid in rm_ids:
+        rpage = by_id[rid]
+        try:
+            secs = roadmap_sections(api, rpage["id"])
+        except Exception as exc:  # names fall back to «Розділ N»
+            plan.errors.append(f"{prop_text(rpage, title_prop)} (розділи): {exc}")
+            secs = {}
+        rtitle = prop_text(rpage, title_prop) or "Roadmap"
+        if not _is_emoji_token(rtitle.split(" ", 1)[0]):
+            rtitle = "🗺️ " + rtitle            # same as the «🗺️ Roadmap» subtopic in Notion
+        rm_info[rid] = (deck_path(cfg, prop_text(rpage, topic_prop), "", rtitle), secs)
     for done, page in enumerate(pages, 1):
         if progress:
             progress(done, total, prop_text(page, cfg.get("title_property", "Назва")))
@@ -322,10 +388,16 @@ def fetch_plan(api, cfg: dict, state: dict, full: bool = False, progress=None) -
         title = prop_text(page, cfg.get("title_property", "Назва"))
         topic = prop_text(page, cfg.get("topic_property", "Тема"))
         sub = prop_text(page, cfg.get("subtopic_property", "Підтема"))
+        rid = rm_of.get(_pid(page["id"]))
+        if _pid(page["id"]) in rm_info:            # the roadmap page itself: its own deck is the roadmap deck
+            deck = rm_info[_pid(page["id"])][0]
+        elif rid in rm_info and rid != _pid(page["id"]):
+            deck = roadmap_deck(cfg, rm_info[rid][0], rm_info[rid][1], prop_text(page, num_prop), title)
+        else:
+            deck = deck_path(cfg, topic, sub, title)
         info = PageInfo(
             page_id=page["id"], title=title, url=page.get("url", ""), topic=topic,
-            subtopic=sub, edited=page.get("last_edited_time", ""),
-            deck=deck_path(cfg, topic, sub, title),
+            subtopic=sub, edited=page.get("last_edited_time", ""), deck=deck,
         )
         prev = known.get(info.page_id) or {}
         if full or prev.get("edited") != info.edited or prev.get("deck") != info.deck:
@@ -382,12 +454,15 @@ class Result:
     moved: int = 0
     removed: int = 0
     decks: int = 0
+    decks_removed: int = 0
     errors: List[str] = field(default_factory=list)
 
     def summary(self) -> str:
         parts = [f"+{self.added} нових", f"{self.updated} оновлено", f"{self.removed} видалено"]
         if self.moved:
             parts.append(f"{self.moved} переміщено")
+        if self.decks_removed:
+            parts.append(f"{self.decks_removed} порожніх колод прибрано")
         text = "Notion → Anki: " + ", ".join(parts)
         if self.errors:
             text += f"; помилок: {len(self.errors)}"
@@ -395,7 +470,7 @@ class Result:
 
     @property
     def changed(self) -> bool:
-        return bool(self.added or self.updated or self.moved or self.removed or self.decks)
+        return bool(self.added or self.updated or self.moved or self.removed or self.decks or self.decks_removed)
 
 
 UNDO_LABEL = "Notion → Anki"
@@ -502,7 +577,29 @@ def apply_plan(col, plan: SyncPlan, cfg: dict, state: dict) -> Result:
     if to_add:
         col.add_notes(to_add)
     res.removed += _remove(col, to_remove - kept, cfg)  # a block moved to another page stays
+    if cfg.get("remove_empty_stale_decks", True):
+        res.decks_removed = _remove_stale_decks(col, cfg, {p.deck for p in plan.pages})
     return res
+
+
+def _remove_stale_decks(col, cfg: dict, wanted: set) -> int:
+    """Delete decks under the root that no page maps to any more (e.g. after a page moved
+    into a roadmap) — only when they hold no cards at all, so nothing is ever lost."""
+    root = _deck_part(cfg.get("root_deck", "2nd Brain"))
+    keep = {root}
+    for d in wanted:
+        parts = d.split("::")
+        keep.update("::".join(parts[:i]) for i in range(1, len(parts) + 1))
+    stale = []
+    for d in col.decks.all_names_and_ids():
+        name = d.name
+        if not name.startswith(root + "::") or name in keep:
+            continue
+        if col.decks.card_count(d.id, include_subdecks=True) == 0:
+            stale.append(d.id)
+    if stale:
+        col.decks.remove(stale)
+    return len(stale)
 
 
 def _remove(col, block_ids, cfg) -> int:

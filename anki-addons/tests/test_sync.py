@@ -227,3 +227,64 @@ def test_merge_failure_is_not_fatal(col, monkeypatch):
     res, changes = sc.apply_with_undo(col, sc.fetch_plan(api, CFG, state), CFG, state)
     assert res.added == 3 and changes.note
     assert sc.load_state(col)["pages"]
+
+
+# ---------------------------------------------------------------- roadmaps
+def rm_page(pid, title, topic, roadmap=None, num="", sub=None, edited="2026-12-01T10:00:00.000Z"):
+    p = page(pid, title, topic, sub, edited)
+    p["properties"]["Roadmap"] = {"type": "relation", "relation": [{"id": roadmap}] if roadmap else []}
+    p["properties"]["Номер"] = {"type": "rich_text", "rich_text": rt(num) if num else []}
+    return p
+
+
+def roadmap_api():
+    api = FakeNotion()
+    api.pages = [
+        rm_page("rm-fin", "Roadmap", "💵 Фінанси"),
+        rm_page("p-inf", "Інфляція", "💵 Фінанси", "rm-fin", "1.2", "💰 Фінграмотність › Особисті фінанси"),
+        rm_page("p-esv", "ЄСВ", "💵 Фінанси", "rm-fin", "8.10", "🧾 Податки › Види податків"),
+        rm_page("p-nb", "Нумізматика", "💵 Фінанси", sub="🪙 Нумізматика"),
+    ]
+    api.add_tree("rm-fin", [blk("h0", "heading_2", "🧭 Як рухатися"), blk("h1", "heading_2", "🧠 1. Гроші й мислення")])
+    api.add_tree("p-inf", [blk("anki", "toggle", "🃏 Anki", [blk("ci", "toggle", "Що таке ІСЦ?", [blk("cia", "paragraph", "Індекс")])])])
+    return api
+
+
+def test_roadmap_pages_go_under_roadmap_deck(col):
+    api = roadmap_api()
+    run(col, api)
+    assert deck_of(col, "ci") == "2nd Brain::💵 Фінанси::🗺️ Roadmap::01 🧠 Гроші й мислення::01.02 Інфляція"
+    names = set(col.decks.all_names())
+    assert "2nd Brain::💵 Фінанси::🗺️ Roadmap::08 Розділ 8::08.10 ЄСВ" in names       # no heading → «Розділ N»
+    assert "2nd Brain::💵 Фінанси::🪙 Нумізматика::Нумізматика" in names            # non-roadmap page unchanged
+
+
+def test_page_moved_into_roadmap_keeps_card_and_cleans_old_deck(col):
+    api = roadmap_api()
+    api.pages[1]["properties"]["Roadmap"]["relation"] = []           # before: a normal page under its subtopic
+    run(col, api)
+    old = "2nd Brain::💵 Фінанси::Фінграмотність::💰 Особисті фінанси::Інфляція"
+    assert deck_of(col, "ci") == old
+    nid = col.find_notes('"NotionId:ci"')[0]
+    api.pages[1]["properties"]["Roadmap"]["relation"] = [{"id": "rm-fin"}]
+    res = run(col, api)
+    assert res.moved == 1 and res.added == 0
+    assert col.find_notes('"NotionId:ci"')[0] == nid                  # same note: review history kept
+    assert deck_of(col, "ci").endswith("::01.02 Інфляція")
+    names = set(col.decks.all_names())
+    assert old not in names and "2nd Brain::💵 Фінанси::Фінграмотність" not in names
+    assert res.decks_removed >= 1
+
+
+def test_ai_subtopics_roadmap_and_general(col):
+    api = FakeNotion()
+    api.pages = [
+        rm_page("rm-ai", "Roadmap", "🤖 AI", sub="🗺️ Roadmap"),
+        rm_page("p-tok", "Tokens", "🤖 AI", "rm-ai", "1.5", "🗺️ Roadmap"),
+        rm_page("p-cl", "Claude", "🤖 AI", sub="🧰 General"),
+    ]
+    run(col, api)
+    names = set(col.decks.all_names())
+    assert "2nd Brain::🤖 AI::🗺️ Roadmap::01 Розділ 1::01.05 Tokens" in names
+    assert "2nd Brain::🤖 AI::🧰 General::Claude" in names
+    assert not any(n.endswith("::🗺️ Roadmap::Roadmap") for n in names)   # the roadmap page is the roadmap deck
